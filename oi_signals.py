@@ -1,4 +1,7 @@
-"""Coinalyze OI + price + funding -> Telegram signal report (1H, crypto only)."""
+"""Coinalyze OI + price + funding -> Telegram signal report (4H, crypto only).
+Stage 1: scan Binance USDT perps for the biggest 4H OI moves.
+Stage 2: re-calculate those coins across ALL exchanges and classify them.
+"""
 import os
 import sys
 import time
@@ -12,13 +15,16 @@ TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TG_CHAT = os.environ["TELEGRAM_CHAT_ID"]
 
 # ---- settings ----
-CANDIDATES = 10
+CANDIDATES = 20          # coins analysed in stage 2 (plus ALWAYS)
 ALWAYS = ["BTC", "ETH"]
 MIN_OI_USD = 5_000_000
-OI_MOVE = 1.5            # % (price effect removed)
-PRICE_MOVE = 0.5         # %
+OI_MOVE = 3.0            # % (price effect removed)
+PRICE_MOVE = 1.0         # %
 FUNDING_HOT = 0.03       # % : crowded side
-CANDLE = 3600
+CANDLE = 4 * 3600        # comparison window: 4 hours
+STEP = 3600              # report runs every hour
+DAY = 6 * CANDLE
+TOP_MARKETS = 8          # markets per coin for volume + liquidations (run time)
 EXCLUDE = {"XAU", "XAG", "CL", "BZ", "SPY", "QQQ", "SOXL", "SOXS", "KORU",
            "TSLA", "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "MSTR",
            "COIN", "CRCL", "HOOD", "INTC", "MU", "SNDK", "SKHYNIX", "SKHY",
@@ -38,6 +44,7 @@ def get(url, params=None, auth=True):
 
 
 def batched(path, symbols, **params):
+    """20 symbols per request, max 40 symbols per minute."""
     out = []
     for i in range(0, len(symbols), 20):
         part = symbols[i:i + 20]
@@ -54,35 +61,54 @@ def base(asset):
 
 
 def whitelist():
-    data = get(CG, {"vs_currency": "usd", "order": "market_cap_desc",
-                    "per_page": 250, "page": 1}, auth=False)
-    return {c["symbol"].upper() for c in data} - EXCLUDE
+    caps = {}
+    for page in (1, 2, 3):
+        data = get(CG, {"vs_currency": "usd", "order": "market_cap_desc",
+                        "per_page": 250, "page": page}, auth=False)
+        for c in data:
+            caps.setdefault(c["symbol"].upper(), c.get("market_cap") or 0)
+        time.sleep(5)
+    return {k: v for k, v in caps.items() if k not in EXCLUDE}
 
 
 def oi_pairs(symbols, last):
+    """symbol -> (previous OI, last OI, OI 24h ago) in USD."""
     data = batched("open-interest-history", symbols, interval="1hour",
-                   **{"from": last - CANDLE, "to": last + CANDLE - 1},
+                   **{"from": last - DAY, "to": last + STEP - 1},
                    convert_to_usd="true")
     out = {}
     for item in data:
         c = {h["t"]: h["c"] for h in item["history"]}
         if c.get(last - CANDLE) and c.get(last) is not None:
-            out[item["symbol"]] = (c[last - CANDLE], c[last])
+            out[item["symbol"]] = (c[last - CANDLE], c[last], c.get(last - DAY))
     return out
 
 
-def price_changes(symbols, last):
+def candles(symbols, last):
+    """symbol -> {time: candle} for the last 24h (+1 candle)."""
     data = batched("ohlcv-history", symbols, interval="1hour",
-                   **{"from": last - CANDLE, "to": last + CANDLE - 1})
-    out = {}
-    for item in data:
-        c = {h["t"]: h["c"] for h in item["history"]}
-        if c.get(last - CANDLE) and c.get(last):
-            out[item["symbol"]] = (c[last] / c[last - CANDLE] - 1) * 100
-    return out
+                   **{"from": last - DAY, "to": last + STEP - 1})
+    return {i["symbol"]: {h["t"]: h for h in i["history"]} for i in data}
+
+
+def liquidations(symbols, last):
+    """symbol -> USD liquidated (longs + shorts) in the last 24h."""
+    data = batched("liquidation-history", symbols, interval="1hour",
+                   **{"from": last - DAY + STEP, "to": last + STEP - 1},
+                   convert_to_usd="true")
+    return {i["symbol"]: sum(h["l"] + h["s"] for h in i["history"]) for i in data}
+
+
+def long_short(symbols, interval, end):
+    """symbol -> (long %, short %) of accounts, latest value before end."""
+    data = batched("long-short-ratio-history", symbols, interval=interval,
+                   **{"from": end - 3 * 86400, "to": end - 1})
+    return {i["symbol"]: (i["history"][-1]["l"], i["history"][-1]["s"])
+            for i in data if i["history"]}
 
 
 def classify(price, oi, funding):
+    """oi = OI change with the price effect removed."""
     if oi >= OI_MOVE:
         if price >= PRICE_MOVE:
             if funding >= FUNDING_HOT:
@@ -103,23 +129,32 @@ def classify(price, oi, funding):
 
 
 def analyse():
-    last = int(time.time()) // CANDLE * CANDLE - CANDLE
+    last = int(time.time()) // STEP * STEP - STEP         # last closed 1H candle
     allowed = whitelist()
     markets = [m for m in get(f"{API}/future-markets")
                if base(m["base_asset"]) in allowed]
     main = {m["symbol"]: base(m["base_asset"]) for m in markets
             if m["exchange"] == "A" and m["is_perpetual"] and m["quote_asset"] == "USDT"}
 
+    # stage 1
     first = oi_pairs(list(main), last)
-    ranked = sorted((s for s, (a, b) in first.items() if b >= MIN_OI_USD),
+    ranked = sorted((s for s, v in first.items() if v[1] >= MIN_OI_USD),
                     key=lambda s: abs(first[s][1] / first[s][0] - 1), reverse=True)
     picked = [s for s in main if main[s] in ALWAYS]
     picked += [s for s in ranked if s not in picked][:CANDIDATES]
     coins = {main[s]: s for s in picked}
 
+    # stage 2: all exchanges
     every = {m["symbol"]: m for m in markets if base(m["base_asset"]) in coins}
     oi = oi_pairs(list(every), last)
-    prices = price_changes(picked, last)
+    top = []
+    for coin in coins:
+        syms = [s for s in oi if base(every[s]["base_asset"]) == coin]
+        top += sorted(syms, key=lambda s: oi[s][1], reverse=True)[:TOP_MARKETS]
+    bars = candles(list(dict.fromkeys(picked + top)), last)
+    liqs = liquidations(top, last)
+    ls_1h = long_short(picked, "1hour", last + STEP)
+    ls_1d = long_short(picked, "daily", last + STEP)
 
     funding_symbols = []
     for coin in coins:
@@ -131,7 +166,8 @@ def analyse():
     rows = []
     for coin, main_symbol in coins.items():
         syms = [s for s in oi if base(every[s]["base_asset"]) == coin]
-        if not syms or main_symbol not in prices:
+        main_bars = bars.get(main_symbol, {})
+        if not syms or last not in main_bars or last - CANDLE not in main_bars:
             continue
         before = sum(oi[s][0] for s in syms)
         after = sum(oi[s][1] for s in syms)
@@ -140,28 +176,82 @@ def analyse():
         if not before or not weight:
             continue
         fr = sum(v * w for v, w in weighted) / weight
-        price = prices[main_symbol]
+        close = main_bars[last]["c"]
+        price = (close / main_bars[last - CANDLE]["c"] - 1) * 100
+        day_ago = main_bars.get(last - DAY)
+        price_24h = (close / day_ago["c"] - 1) * 100 if day_ago else None
+
+        day = [s for s in syms if oi[s][2]]
+        before_24h = sum(oi[s][2] for s in day)
+        oi_24h = (sum(oi[s][1] for s in day) / before_24h - 1) * 100 if before_24h else None
+
+        volume = 0
+        for s in syms:
+            in_base = every[s].get("oi_lq_vol_denominated_in") == "BASE_ASSET"
+            for t, h in bars.get(s, {}).items():
+                if s in top and t > last - DAY:
+                    volume += h["v"] * (h["c"] if in_base else 1)
+        cap = allowed.get(coin) or 0
         oi_usd = (after / before - 1) * 100
         oi_adj = ((after / before) / (1 + price / 100) - 1) * 100
-        rows.append((coin, price, oi_usd, oi_adj, fr, after, classify(price, oi_adj, fr)))
-    return rows, last + CANDLE
+        extra = {
+            "close": close, "price_24h": price_24h, "oi_24h": oi_24h,
+            "cap": cap, "volume": volume,
+            "liqs": sum(liqs.get(s, 0) for s in syms),
+            "ls_1h": ls_1h.get(main_symbol), "ls_1d": ls_1d.get(main_symbol),
+        }
+        rows.append((coin, price, oi_usd, oi_adj, fr, after,
+                     classify(price, oi_adj, fr), extra))
+    return rows, last + STEP
+
+
+def money(x):
+    if not x:
+        return "-"
+    for limit, unit in ((1e9, "b"), (1e6, "m"), (1e3, "k")):
+        if x >= limit:
+            return f"${x / limit:,.2f}{unit}"
+    return f"${x:,.0f}"
+
+
+def pct(x):
+    return "-" if x is None else f"{x:+.2f}%"
+
+
+def ratio(a, b):
+    return f"{a / b:.2f}" if a and b else "-"
+
+
+def shares(x):
+    return f"L {x[0]:.1f}% / S {x[1]:.1f}%" if x else "-"
 
 
 def messages(rows, close_ts):
     stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(close_ts))
-    order = ["🟢", "🟡", "🔴", "🟠", "⚪"]
+    order = ["🟢", "🟡", "🔴", "🟠", "⚪"]   # long, crowded long, short, crowded short, neutral
     top = {"BTC": 0, "ETH": 1}
     rows.sort(key=lambda r: (top.get(r[0], 2),
                              next(i for i, o in enumerate(order) if r[6].startswith(o)),
                              -abs(r[3])))
-    blocks = [f"<b>OI signals 1H</b> | {stamp}"]
-    for coin, price, oi_usd, oi_adj, fr, total, label in rows:
+    blocks = [f"<b>CoinFinder PRO | 4H (هر ساعت)</b> | {stamp}"]
+    for coin, price, oi_usd, oi_adj, fr, total, label, x in rows:
         mark = "🔷 " if coin in ALWAYS else ""
-        blocks.append(f"{mark}<b>{coin}</b>  {label}\n"
-                      f"قیمت: {price:+.2f}%\nOI: {oi_usd:+.2f}% (خالص {oi_adj:+.2f}%)\n"
-                      f"فاندینگ: {fr:+.4f}%\nحجم OI: ${total / 1e6:,.0f}m")
+        blocks.append("\n".join([
+            f"{mark}<b>{coin}</b>  {label}",
+            f"قیمت: ${x['close']:,.8g}",
+            f"تغییر قیمت: 4H {pct(price)} | 24H {pct(x['price_24h'])}",
+            f"OI: {money(total)}",
+            f"تغییر OI: 4H {pct(oi_usd)} (خالص {pct(oi_adj)}) | 24H {pct(x['oi_24h'])}",
+            f"مارکت‌کپ: {money(x['cap'])}",
+            f"حجم 24H: {money(x['volume'])}",
+            f"OI/Vol: {ratio(total, x['volume'])} | OI/MCap: {ratio(total, x['cap'])} | Vol/MCap: {ratio(x['volume'], x['cap'])}",
+            f"فاندینگ: {fr:+.4f}%",
+            f"لیکویید 24H: {money(x['liqs'])}",
+            f"اکانت‌ها 1H: {shares(x['ls_1h'])}",
+            f"اکانت‌ها 1D: {shares(x['ls_1d'])}",
+        ]))
     text = ""
-    for block in blocks:
+    for block in blocks:                      # Telegram limit: 4096 chars
         if len(text) + len(block) > 3800:
             yield text
             text = ""
