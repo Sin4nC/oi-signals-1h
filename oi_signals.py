@@ -1,7 +1,8 @@
-"""Coinalyze OI + price + funding -> Telegram signal report (4H, crypto only).
-Stage 1: scan Binance USDT perps for the biggest 4H OI moves.
-Stage 2: re-calculate those coins across ALL exchanges and classify them.
+"""Breakout + Measured Move (4H) on Binance USDT perps, confirmed by OI, CVD and funding.
+All data comes from Coinalyze. Breakout rules are the same as breakout_scanner_perp.py.
 """
+import html
+import math
 import os
 import sys
 import time
@@ -14,24 +15,32 @@ KEY = os.environ["COINALYZE_API_KEY"]
 TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TG_CHAT = os.environ["TELEGRAM_CHAT_ID"]
 
-# ---- settings ----
-CANDIDATES = 20          # coins analysed in stage 2 (plus ALWAYS)
-ALWAYS = ["BTC", "ETH"]
-MIN_OI_USD = 5_000_000
-OI_MOVE = 3.0            # % (price effect removed)
-PRICE_MOVE = 1.0         # %
-FUNDING_HOT = 0.03       # % : crowded side
-CANDLE = 4 * 3600        # comparison window: 4 hours
-STEP = 3600              # report runs every hour
-DAY = 6 * CANDLE
-CVD_MOVE = 5.0           # % of 4H volume: buyers / sellers clearly stronger
-TOP_MARKETS = 8          # markets per coin for volume + liquidations (run time)
+# ---- breakout settings (same as the MEXC scanner) ----
+LOOKBACKS = [15, 20, 30, 40]
+MIN_BODY = 0.65
+MAX_INDIVIDUAL_WICK = 0.32
+MIN_BODY_VS_AVG = 1.5
+AVG_BODY_PERIOD = 20
+MAX_BO_CANDLES = 5
+MM_SCALE = "log"
+GAP_MODE = "fvg"
+WINDOW = 50
+MAX_AGO = 1
+MIN_VOLUME = 1_000_000
+# ---- confirmation settings ----
+OI_CONFIRM = 2.0         # % new positions during the breakout (price effect removed)
+CVD_MOVE = 5.0           # % of volume
+FUNDING_HOT = 0.03       # %
+TOP_MARKETS = 8
+CANDLE = 4 * 3600
+TICK = 1e-10
 EXCLUDE = {"XAU", "XAG", "CL", "BZ", "SPY", "QQQ", "SOXL", "SOXS", "KORU",
            "TSLA", "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "MSTR",
            "COIN", "CRCL", "HOOD", "INTC", "MU", "SNDK", "SKHYNIX", "SKHY",
            "SAMSUNG", "SPCX", "ANTHROPIC"}
 
 
+# ----- data -----
 def get(url, params=None, auth=True):
     headers = {"api_key": KEY} if auth else None
     for _ in range(6):
@@ -62,228 +71,210 @@ def base(asset):
 
 
 def whitelist():
-    caps = {}
+    names = set()
     for page in (1, 2, 3):
         data = get(CG, {"vs_currency": "usd", "order": "market_cap_desc",
                         "per_page": 250, "page": page}, auth=False)
-        for c in data:
-            caps.setdefault(c["symbol"].upper(), c.get("market_cap") or 0)
+        names.update(c["symbol"].upper() for c in data)
         time.sleep(5)
-    return {k: v for k, v in caps.items() if k not in EXCLUDE}
+    return names - EXCLUDE
 
 
-def oi_pairs(symbols, last):
-    """symbol -> (previous OI, last OI, OI 24h ago) in USD."""
-    data = batched("open-interest-history", symbols, interval="1hour",
-                   **{"from": last - DAY, "to": last + STEP - 1},
-                   convert_to_usd="true")
-    out = {}
-    for item in data:
-        c = {h["t"]: h["c"] for h in item["history"]}
-        if c.get(last - CANDLE) and c.get(last) is not None:
-            out[item["symbol"]] = (c[last - CANDLE], c[last], c.get(last - DAY))
-    return out
+# ----- breakout rules -----
+def qfloor(x):
+    return math.floor(x / TICK + 1e-9) * TICK
 
 
-def candles(symbols, last):
-    """symbol -> {time: candle} for the last 24h (+1 candle)."""
-    data = batched("ohlcv-history", symbols, interval="1hour",
-                   **{"from": last - DAY, "to": last + STEP - 1})
-    return {i["symbol"]: {h["t"]: h for h in i["history"]} for i in data}
+def check_breakout(kl, end, k, side):
+    """Candles [end-k+1 .. end]; kl rows are (time, open, high, low, close)."""
+    s = end - k + 1
+    if s < max(LOOKBACKS[0], AVG_BODY_PERIOD):
+        return None
+    group = kl[s:end + 1]
+    if any((c[4] - c[1]) * side <= 0 for c in group):
+        return None
+    o, c = group[0][1], group[-1][4]
+    h, l = max(x[2] for x in group), min(x[3] for x in group)
+    rng, body = h - l, abs(c - o)
+    if rng <= 0 or body / rng < MIN_BODY:
+        return None
+    if max((h - max(o, c)) / rng, (min(o, c) - l) / rng) > MAX_INDIVIDUAL_WICK:
+        return None
+    avg_body = sum(abs(x[4] - x[1]) for x in kl[s - AVG_BODY_PERIOD:s]) / AVG_BODY_PERIOD
+    if body / k < MIN_BODY_VS_AVG * avg_body:
+        return None
 
+    edge = kl[s - 1][2] if side == 1 else kl[s - 1][3]
+    if GAP_MODE == "close" and (qfloor(c) - qfloor(edge)) * side <= 0:
+        return None
+    if GAP_MODE == "fvg":
+        def has_fvg(i):
+            if i + 1 >= len(kl):
+                return False
+            left = kl[i - 1][2] if side == 1 else kl[i - 1][3]
+            right = kl[i + 1][3] if side == 1 else kl[i + 1][2]
+            return (qfloor(right) - qfloor(left)) * side > 0
+        if not any(has_fvg(i) for i in range(s, end + 1)):
+            return None
 
-def liquidations(symbols, last):
-    """symbol -> USD liquidated (longs + shorts) in the last 24h."""
-    data = batched("liquidation-history", symbols, interval="1hour",
-                   **{"from": last - DAY + STEP, "to": last + STEP - 1},
-                   convert_to_usd="true")
-    return {i["symbol"]: sum(h["l"] + h["s"] for h in i["history"]) for i in data}
-
-
-def long_short(symbols, interval, end):
-    """symbol -> (long %, short %) of accounts, latest value before end."""
-    data = batched("long-short-ratio-history", symbols, interval=interval,
-                   **{"from": end - 3 * 86400, "to": end - 1})
-    return {i["symbol"]: (i["history"][-1]["l"], i["history"][-1]["s"])
-            for i in data if i["history"]}
-
-
-def classify(price, oi, funding):
-    """oi = OI change with the price effect removed."""
-    if oi >= OI_MOVE:
-        if price >= PRICE_MOVE:
-            if funding >= FUNDING_HOT:
-                return "🟡 لانگ‌ها شلوغ‌اند: خطر ریزش، دنبالش نرو"
-            return "🟢 مناسب بررسی لانگ (لانگ‌های جدید)"
-        if price <= -PRICE_MOVE:
-            if funding <= -FUNDING_HOT:
-                return "🟠 شورت‌ها شلوغ‌اند: خطر short squeeze"
-            return "🔴 مناسب بررسی شورت (شورت‌های جدید)"
-        return "⚪ پوزیشن‌ها در حال جمع شدن: منتظر شکست باش"
-    if oi <= -OI_MOVE:
-        if price >= PRICE_MOVE:
-            return "⚪ بسته شدن شورت‌ها: صعود ضعیف"
-        if price <= -PRICE_MOVE:
-            return "⚪ بسته شدن یا لیکویید لانگ‌ها: صبر کن"
-        return "⚪ خروج پول"
-    return "⚪ خنثی"
-
-
-def analyse():
-    last = int(time.time()) // STEP * STEP - STEP         # last closed 1H candle
-    allowed = whitelist()
-    markets = [m for m in get(f"{API}/future-markets")
-               if base(m["base_asset"]) in allowed]
-    main = {m["symbol"]: base(m["base_asset"]) for m in markets
-            if m["exchange"] == "A" and m["is_perpetual"] and m["quote_asset"] == "USDT"}
-
-    # stage 1
-    first = oi_pairs(list(main), last)
-    ranked = sorted((s for s, v in first.items() if v[1] >= MIN_OI_USD),
-                    key=lambda s: abs(first[s][1] / first[s][0] - 1), reverse=True)
-    picked = [s for s in main if main[s] in ALWAYS]
-    picked += [s for s in ranked if s not in picked][:CANDIDATES]
-    coins = {main[s]: s for s in picked}
-
-    # stage 2: all exchanges
-    every = {m["symbol"]: m for m in markets if base(m["base_asset"]) in coins}
-    oi = oi_pairs(list(every), last)
-    top = []
-    for coin in coins:
-        syms = [s for s in oi if base(every[s]["base_asset"]) == coin]
-        top += sorted(syms, key=lambda s: oi[s][1], reverse=True)[:TOP_MARKETS]
-    bars = candles(list(dict.fromkeys(picked + top)), last)
-    liqs = liquidations(top, last)
-    ls_1h = long_short(picked, "1hour", last + STEP)
-    ls_1d = long_short(picked, "daily", last + STEP)
-
-    funding_symbols = []
-    for coin in coins:
-        perps = [s for s in oi if every[s]["is_perpetual"]
-                 and base(every[s]["base_asset"]) == coin]
-        funding_symbols += sorted(perps, key=lambda s: oi[s][1], reverse=True)[:4]
-    funding = {f["symbol"]: f["value"] for f in batched("funding-rate", funding_symbols)}
-
-    rows = []
-    for coin, main_symbol in coins.items():
-        syms = [s for s in oi if base(every[s]["base_asset"]) == coin]
-        main_bars = bars.get(main_symbol, {})
-        if not syms or last not in main_bars or last - CANDLE not in main_bars:
+    passed = []
+    for n in LOOKBACKS:
+        if s - n < 0:
             continue
-        before = sum(oi[s][0] for s in syms)
-        after = sum(oi[s][1] for s in syms)
-        weighted = [(funding[s], oi[s][1]) for s in syms if funding.get(s) is not None]
-        weight = sum(w for _, w in weighted)
-        if not before or not weight:
-            continue
-        fr = sum(v * w for v, w in weighted) / weight
-        close = main_bars[last]["c"]
-        price = (close / main_bars[last - CANDLE]["c"] - 1) * 100
-        day_ago = main_bars.get(last - DAY)
-        price_24h = (close / day_ago["c"] - 1) * 100 if day_ago else None
+        level = (max(x[2] for x in kl[s - n:s]) if side == 1
+                 else min(x[3] for x in kl[s - n:s]))
+        if (qfloor(c) - qfloor(level)) * side > 0:
+            passed.append(n)
+    if not passed:
+        return None
+    return {"side": side, "start": s, "end": end, "k": k, "o": o, "c": c,
+            "h": h, "l": l, "n": max(passed)}
 
-        day = [s for s in syms if oi[s][2]]
-        before_24h = sum(oi[s][2] for s in day)
-        oi_24h = (sum(oi[s][1] for s in day) / before_24h - 1) * 100 if before_24h else None
 
-        volume = 0
-        for s in syms:
-            in_base = every[s].get("oi_lq_vol_denominated_in") == "BASE_ASSET"
-            for t, h in bars.get(s, {}).items():
-                if s in top and t > last - DAY:
-                    volume += h["v"] * (h["c"] if in_base else 1)
-        cap = allowed.get(coin) or 0
+def measure(kl, b):
+    side, o, c = b["side"], b["o"], b["c"]
+    wick = b["h"] if side == 1 else b["l"]
+    if MM_SCALE == "log":
+        b["mm"], b["rev"] = c * c / o, o * o / c
+        b["mm_wick"] = wick * (b["h"] / b["l"]) ** side
+    else:
+        size = abs(c - o)
+        b["mm"], b["rev"] = c + side * size, o - side * size
+        b["mm_wick"] = wick + side * (b["h"] - b["l"])
 
-        delta = total_volume = 0
-        for s in syms:
-            if s not in top or not every[s].get("has_buy_sell_data", True):
+    status = "ACTIVE"
+    for _, _, h, l, close in kl[b["end"] + 1:]:
+        fav, adv = (h, l) if side == 1 else (l, h)
+        if status in ("ACTIVE", "REVERSED"):
+            if status == "ACTIVE" and (fav - b["mm"]) * side >= 0:
+                status = "MM_HIT"
+            elif status == "ACTIVE" and (close - o) * side < 0:
+                status = "REVERSED"
+            if status == "REVERSED" and (adv - b["rev"]) * side <= 0:
+                status = "REV_HIT"
+                break
+        if status == "MM_HIT" and (fav - b["mm_wick"]) * side >= 0:
+            status = "WICK_MM_HIT"
+            break
+    b["status"] = status
+    return b
+
+
+def find_signals(kl):
+    last = len(kl) - 1
+    if len(kl) < max(LOOKBACKS) + 5:
+        return []
+    first = max(last - WINDOW + 1, max(LOOKBACKS))
+    found = []
+    for side in (1, -1):
+        hit = None
+        for end in range(last, first - 1, -1):
+            for k in range(MAX_BO_CANDLES, 0, -1):
+                hit = check_breakout(kl, end, k, side)
+                if hit:
+                    break
+            if hit:
+                break
+        if hit:
+            measure(kl, hit)
+            if hit["status"] not in ("WICK_MM_HIT", "REV_HIT") and last - hit["end"] <= MAX_AGO:
+                hit["ago"] = last - hit["end"]
+                hit["price"] = kl[last][4]
+                hit["before_close"] = kl[hit["start"] - 1][4]
+                hit["t_before"] = kl[hit["start"] - 1][0]
+                hit["t_start"] = kl[hit["start"]][0]
+                hit["t_end"] = kl[hit["end"]][0]
+                found.append(hit)
+    return found
+
+
+# ----- confirmation across exchanges -----
+def confirm(signals, markets):
+    every = {m["symbol"]: m for m in markets
+             if base(m["base_asset"]) in {s["coin"] for s in signals}}
+    frm = min(s["t_before"] for s in signals)
+    to = int(time.time()) // CANDLE * CANDLE - 1
+    oi = {i["symbol"]: {h["t"]: h["c"] for h in i["history"]}
+          for i in batched("open-interest-history", list(every), interval="4hour",
+                           convert_to_usd="true", **{"from": frm, "to": to})}
+    top = {}
+    for coin in {s["coin"] for s in signals}:
+        syms = [x for x in oi if base(every[x]["base_asset"]) == coin and oi[x]]
+        top[coin] = sorted(syms, key=lambda x: oi[x][max(oi[x])], reverse=True)[:TOP_MARKETS]
+    flat = [x for syms in top.values() for x in syms]
+    bars = {i["symbol"]: i["history"]
+            for i in batched("ohlcv-history", flat, interval="4hour", **{"from": frm, "to": to})}
+    perps = [x for syms in top.values() for x in [y for y in syms if every[y]["is_perpetual"]][:4]]
+    funding = {f["symbol"]: f["value"] for f in batched("funding-rate", perps)}
+
+    for s in signals:
+        syms = top.get(s["coin"], [])
+        pairs = [(oi[x][s["t_before"]], oi[x][s["t_end"]]) for x in oi
+                 if base(every[x]["base_asset"]) == s["coin"]
+                 and oi[x].get(s["t_before"]) and oi[x].get(s["t_end"])]
+        before = sum(p[0] for p in pairs)
+        s["oi"] = ((sum(p[1] for p in pairs) / before) / (s["c"] / s["before_close"]) - 1) * 100 if before else None
+
+        delta = volume = 0
+        for x in syms:
+            if not every[x].get("has_buy_sell_data", True):
                 continue
-            in_base = every[s].get("oi_lq_vol_denominated_in") == "BASE_ASSET"
-            for t, h in bars.get(s, {}).items():
-                if last - CANDLE < t <= last and h.get("bv") is not None:
+            in_base = every[x].get("oi_lq_vol_denominated_in") == "BASE_ASSET"
+            for h in bars.get(x, []):
+                if s["t_start"] <= h["t"] <= s["t_end"] and h.get("bv") is not None:
                     usd = h["c"] if in_base else 1
                     delta += (2 * h["bv"] - h["v"]) * usd
-                    total_volume += h["v"] * usd
-        cvd = (delta, delta / total_volume * 100) if total_volume else None
-        oi_usd = (after / before - 1) * 100
-        oi_adj = ((after / before) / (1 + price / 100) - 1) * 100
-        extra = {
-            "close": close, "cvd": cvd, "price_24h": price_24h, "oi_24h": oi_24h,
-            "cap": cap, "volume": volume,
-            "liqs": sum(liqs.get(s, 0) for s in syms),
-            "ls_1h": ls_1h.get(main_symbol), "ls_1d": ls_1d.get(main_symbol),
-        }
-        rows.append((coin, price, oi_usd, oi_adj, fr, after,
-                     classify(price, oi_adj, fr), extra))
-    return rows, last + STEP
+                    volume += h["v"] * usd
+        s["cvd"] = delta / volume * 100 if volume else None
+
+        weighted = [(funding[x], oi[x][max(oi[x])]) for x in syms if funding.get(x) is not None]
+        weight = sum(w for _, w in weighted)
+        s["fr"] = sum(v * w for v, w in weighted) / weight if weight else None
+        grade(s)
 
 
-def cvd_line(x, price):
-    if x["cvd"] is None:
-        return "CVD 4H: -"
-    usd, share = x["cvd"]
-    if abs(share) < CVD_MOVE:
-        note = "➖ نامشخص"
-    elif (share > 0) == (price > 0):
-        note = "✅ هم‌جهت با قیمت"
-    else:
-        note = "⚠️ واگرایی با قیمت"
-    sign = "+" if usd >= 0 else "-"
-    return f"CVD 4H: {sign}{money(abs(usd))} ({share:+.1f}%) {note}"
+def grade(s):
+    if None in (s["oi"], s["cvd"], s["fr"]):
+        s["rank"], s["label"], s["why"] = 2, "❔ دیتا ناقص", []
+        return
+    why = []
+    if s["oi"] < OI_CONFIRM:
+        why.append("OI کم")
+    if s["side"] * s["cvd"] < CVD_MOVE:
+        why.append("CVD تأیید نکرد")
+    if s["side"] * s["fr"] >= FUNDING_HOT:
+        why.append("فاندینگ شلوغ")
+    s["rank"], s["label"], s["why"] = (1, "⚠️ ضعیف", why) if why else (0, "✅ تأییدشده", why)
 
 
-def money(x):
-    if not x:
-        return "-"
-    for limit, unit in ((1e9, "b"), (1e6, "m"), (1e3, "k")):
-        if x >= limit:
-            return f"${x / limit:,.2f}{unit}"
-    return f"${x:,.0f}"
+# ----- report -----
+def block(s):
+    status = {"ACTIVE": f"🎯 mmbo: {s['mm']:g}",
+              "MM_HIT": f"🎯 mmbo خورد، بعدی: {s['mm_wick']:g}",
+              "REVERSED": f"↩️ برگشته، هدف rev: {s['rev']:g}"}[s["status"]]
+    num = lambda v, fmt: "-" if v is None else format(v, fmt)
+    lines = [f"<b>{html.escape(s['coin'])}</b> {s['label']}",
+             f"BO: {s['k']} کندل | LB {s['n']} | قیمت {s['price']:g}",
+             status,
+             f"OI {num(s['oi'], '+.1f')}% | CVD {num(s['cvd'], '+.0f')}% | FR {num(s['fr'], '+.3f')}%"]
+    if s["why"]:
+        lines.append("دلیل: " + "، ".join(s["why"]))
+    return "\n".join(lines)
 
 
-def pct(x):
-    return "-" if x is None else f"{x:+.2f}%"
-
-
-def ratio(a, b):
-    return f"{a / b:.2f}" if a and b else "-"
-
-
-def shares(x):
-    return f"L {x[0]:.1f}% / S {x[1]:.1f}%" if x else "-"
-
-
-def messages(rows, close_ts):
-    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(close_ts))
-    order = ["🟢", "🟡", "🔴", "🟠", "⚪"]   # long, crowded long, short, crowded short, neutral
-    top = {"BTC": 0, "ETH": 1}
-    rows.sort(key=lambda r: (top.get(r[0], 2),
-                             next(i for i, o in enumerate(order) if r[6].startswith(o)),
-                             -abs(r[3])))
-    blocks = [f"<b>CoinFinder PRO | 4H (هر ساعت)</b> | {stamp}"]
-    for coin, price, oi_usd, oi_adj, fr, total, label, x in rows:
-        mark = "🔷 " if coin in ALWAYS else ""
-        blocks.append("\n".join([
-            f"{mark}<b>{coin}</b>  {label}",
-            f"قیمت: ${x['close']:,.8g}",
-            f"تغییر قیمت: 4H {pct(price)} | 24H {pct(x['price_24h'])}",
-            f"OI: {money(total)}",
-            f"تغییر OI: 4H {pct(oi_usd)} (خالص {pct(oi_adj)}) | 24H {pct(x['oi_24h'])}",
-            f"مارکت‌کپ: {money(x['cap'])}",
-            f"حجم 24H: {money(x['volume'])}",
-            f"OI/Vol: {ratio(total, x['volume'])} | OI/MCap: {ratio(total, x['cap'])} | Vol/MCap: {ratio(x['volume'], x['cap'])}",
-            cvd_line(x, price),
-            f"فاندینگ: {fr:+.4f}%",
-            f"لیکویید 24H: {money(x['liqs'])}",
-            f"اکانت‌ها 1H: {shares(x['ls_1h'])}",
-            f"اکانت‌ها 1D: {shares(x['ls_1d'])}",
-        ]))
+def messages(signals, scanned):
+    when = time.strftime("%m-%d %H:%M", time.gmtime(int(time.time()) // CANDLE * CANDLE))
+    blocks = [f"<b>CoinFinder BO</b> | 4H | {when} UTC\nاسکن: {scanned}"]
+    for side, title in ((1, "🟢 <b>لانگ</b>"), (-1, "🔴 <b>شورت</b>")):
+        picks = sorted((s for s in signals if s["side"] == side), key=lambda s: (s["rank"], s["ago"]))
+        blocks.append(title if picks else f"{title}: سیگنال جدید نیست")
+        blocks += [block(s) for s in picks]
     text = ""
-    for block in blocks:                      # Telegram limit: 4096 chars
-        if len(text) + len(block) > 3800:
+    for b in blocks:
+        if text and len(text) + len(b) > 3800:
             yield text
             text = ""
-        text += block + "\n\n"
+        text += b + "\n\n"
     yield text
 
 
@@ -295,9 +286,37 @@ def send(text):
         sys.exit(f"Telegram error {r.status_code}: {r.text}")
 
 
+def analyse():
+    allowed = whitelist()
+    markets = [m for m in get(f"{API}/future-markets") if base(m["base_asset"]) in allowed]
+    main = {m["symbol"]: m for m in markets
+            if m["exchange"] == "A" and m["is_perpetual"] and m["quote_asset"] == "USDT"}
+    now = int(time.time())
+    end = now // CANDLE * CANDLE - 1                 # closed candles only
+    need = max(WINDOW + max(LOOKBACKS) + AVG_BODY_PERIOD + 8, 150)
+    data = batched("ohlcv-history", list(main), interval="4hour",
+                   **{"from": end - need * CANDLE, "to": end})
+    signals, scanned = [], 0
+    for item in data:
+        h = item["history"]
+        if not h or h[-1]["t"] != end + 1 - CANDLE:
+            continue
+        m = main[item["symbol"]]
+        in_base = m.get("oi_lq_vol_denominated_in") == "BASE_ASSET"
+        if sum(x["v"] * (x["c"] if in_base else 1) for x in h[-6:]) < MIN_VOLUME:
+            continue
+        scanned += 1
+        for s in find_signals([(x["t"], x["o"], x["h"], x["l"], x["c"]) for x in h]):
+            s["coin"] = base(m["base_asset"])
+            signals.append(s)
+    if signals:
+        confirm(signals, markets)
+    return signals, scanned
+
+
 if __name__ == "__main__":
-    rows, close_ts = analyse()
-    if not rows:
+    signals, scanned = analyse()
+    if not scanned:
         sys.exit("no data returned")
-    for msg in messages(rows, close_ts):
+    for msg in messages(signals, scanned):
         send(msg)
