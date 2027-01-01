@@ -24,6 +24,7 @@ FUNDING_HOT = 0.03       # % : crowded side
 CANDLE = 4 * 3600        # comparison window: 4 hours
 STEP = 3600              # report runs every hour
 DAY = 6 * CANDLE
+CVD_MOVE = 5.0           # % of 4H volume: buyers / sellers clearly stronger
 TOP_MARKETS = 8          # markets per coin for volume + liquidations (run time)
 EXCLUDE = {"XAU", "XAG", "CL", "BZ", "SPY", "QQQ", "SOXL", "SOXS", "KORU",
            "TSLA", "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "MSTR",
@@ -192,10 +193,22 @@ def analyse():
                 if s in top and t > last - DAY:
                     volume += h["v"] * (h["c"] if in_base else 1)
         cap = allowed.get(coin) or 0
+
+        delta = total_volume = 0
+        for s in syms:
+            if s not in top or not every[s].get("has_buy_sell_data", True):
+                continue
+            in_base = every[s].get("oi_lq_vol_denominated_in") == "BASE_ASSET"
+            for t, h in bars.get(s, {}).items():
+                if last - CANDLE < t <= last and h.get("bv") is not None:
+                    usd = h["c"] if in_base else 1
+                    delta += (2 * h["bv"] - h["v"]) * usd
+                    total_volume += h["v"] * usd
+        cvd = (delta, delta / total_volume * 100) if total_volume else None
         oi_usd = (after / before - 1) * 100
         oi_adj = ((after / before) / (1 + price / 100) - 1) * 100
         extra = {
-            "close": close, "price_24h": price_24h, "oi_24h": oi_24h,
+            "close": close, "cvd": cvd, "price_24h": price_24h, "oi_24h": oi_24h,
             "cap": cap, "volume": volume,
             "liqs": sum(liqs.get(s, 0) for s in syms),
             "ls_1h": ls_1h.get(main_symbol), "ls_1d": ls_1d.get(main_symbol),
@@ -203,6 +216,20 @@ def analyse():
         rows.append((coin, price, oi_usd, oi_adj, fr, after,
                      classify(price, oi_adj, fr), extra))
     return rows, last + STEP
+
+
+def cvd_line(x, price):
+    if x["cvd"] is None:
+        return "CVD 4H: -"
+    usd, share = x["cvd"]
+    if abs(share) < CVD_MOVE:
+        note = "➖ نامشخص"
+    elif (share > 0) == (price > 0):
+        note = "✅ هم‌جهت با قیمت"
+    else:
+        note = "⚠️ واگرایی با قیمت"
+    sign = "+" if usd >= 0 else "-"
+    return f"CVD 4H: {sign}{money(abs(usd))} ({share:+.1f}%) {note}"
 
 
 def money(x):
@@ -245,6 +272,7 @@ def messages(rows, close_ts):
             f"مارکت‌کپ: {money(x['cap'])}",
             f"حجم 24H: {money(x['volume'])}",
             f"OI/Vol: {ratio(total, x['volume'])} | OI/MCap: {ratio(total, x['cap'])} | Vol/MCap: {ratio(x['volume'], x['cap'])}",
+            cvd_line(x, price),
             f"فاندینگ: {fr:+.4f}%",
             f"لیکویید 24H: {money(x['liqs'])}",
             f"اکانت‌ها 1H: {shares(x['ls_1h'])}",
